@@ -49,12 +49,15 @@ export async function handleSiteRequest(request: Request, env: SiteEnv): Promise
       return digest ? json(digest) : json({ error: 'digest_not_found' }, 404);
     }
     // Explicit public projection. Never expose prompts, private profile, feedback or budgets.
-    const items = await store.all(`SELECT id,url,title,summary,publishedAt,score,topicId,channel FROM (
-      SELECT n.id,n.url,n.title,n.summary,n.published_at AS publishedAt,c.score,t.id AS topicId,t.name AS channel,
-      ROW_NUMBER() OVER(PARTITION BY n.id ORDER BY c.score DESC,t.id) AS rank
-      FROM site_candidates c JOIN site_news n ON n.id=c.article_id JOIN site_topics t ON t.id=c.topic_id
-      WHERE c.status='accepted' AND t.enabled=1 AND n.published_at>=?
-    ) WHERE rank=1 ORDER BY publishedAt DESC,score DESC,id LIMIT 100`, new Date(Date.now() - 14 * 86400000).toISOString());
+    const items = await store.all(`SELECT n.id,n.url,n.title,n.summary,n.published_at AS publishedAt,c.score,t.id AS topicId,t.name AS channel
+      FROM site_news n INDEXED BY site_news_published
+      CROSS JOIN site_candidates c ON c.article_id=n.id AND c.topic_id=(
+        SELECT best.topic_id FROM site_candidates best INDEXED BY site_article_best_topic
+        CROSS JOIN site_topics enabled ON enabled.id=best.topic_id
+        WHERE best.article_id=n.id AND best.status='accepted' AND enabled.enabled=1
+        ORDER BY best.score DESC,best.topic_id LIMIT 1)
+      CROSS JOIN site_topics t ON t.id=c.topic_id
+      WHERE n.published_at>=? ORDER BY n.published_at DESC,c.score DESC,n.id LIMIT 100`, new Date(Date.now() - 14 * 86400000).toISOString());
     const channels = await store.all('SELECT id,name FROM site_topics WHERE enabled=1 ORDER BY id');
     const last = await store.first<{ finished_at: number }>("SELECT finished_at FROM site_runs WHERE status='completed' AND searches+evaluations>0 ORDER BY finished_at DESC LIMIT 1");
     const latest = await store.first<{ status: string }>('SELECT status FROM site_runs ORDER BY started_at DESC LIMIT 1');
