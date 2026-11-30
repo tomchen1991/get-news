@@ -75,8 +75,9 @@ async function hash(text: string): Promise<string> {
 export async function reserve(store: Store, kind: 'search' | 'jev', id: string, ref: string, now: number, day: string, month: string, daily: number, monthly: number, topicId: string | null = null) {
   return await store.run(`INSERT OR IGNORE INTO site_attempts(id,kind,day,month,ref,status,started_at,topic_id)
     SELECT ?,?,?,?,?, 'reserved',?,? WHERE
-    (SELECT COALESCE(sum(units),0) FROM site_attempts WHERE kind=? AND day=?) < ? AND
-    (SELECT COALESCE(sum(units),0) FROM site_attempts WHERE kind=? AND month=?) < ?`, id, kind, day, month, ref, now, topicId, kind, day, daily, kind, month, monthly) === 1;
+    NOT EXISTS(SELECT 1 FROM site_attempts WHERE id=?) AND
+    COALESCE((SELECT units FROM site_budget_days WHERE kind=? AND month=? AND day=?),0) < ? AND
+    (SELECT COALESCE(sum(units),0) FROM site_budget_days WHERE kind=? AND month=?) < ?`, id, kind, day, month, ref, now, topicId, id, kind, month, day, daily, kind, month, monthly) === 1;
 }
 export async function runNewsSite(env: SiteEnv, deps: { search?: SearchProvider; evaluator?: Evaluator; now?: () => number; scheduledAt?: number; manualDay?: string } = {}): Promise<SiteStats> {
   const now = deps.now ?? Date.now, start = now();

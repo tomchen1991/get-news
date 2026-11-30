@@ -53,7 +53,7 @@ export async function handleNewsChat(request: Request, env: SiteEnv, deps: { fet
     const [daily, monthly] = tavilyBudget(env);
     if (await store.first("SELECT provider FROM site_provider_state WHERE provider='tavily' AND (until_at IS NULL OR until_at>?)", now)) return json({ error: 'search_paused' }, 503);
     const usage = await store.first<{ daily: number; monthly: number }>(`SELECT COALESCE(SUM(CASE WHEN day=? THEN units ELSE 0 END),0) AS daily,
-      COALESCE(SUM(units),0) AS monthly FROM site_attempts WHERE kind='search' AND month=?`, clock.day, clock.month);
+      COALESCE(SUM(units),0) AS monthly FROM site_budget_days WHERE kind='search' AND month=?`, clock.day, clock.month);
     if ((usage?.daily ?? 0) >= daily || (usage?.monthly ?? 0) >= monthly) return json({ error: 'budget_exhausted' }, 429);
     const chat = createGatewayChat(env.AI, env.AI_GATEWAY_ID, env.DIGEST_MODEL, 400, false);
     // Atomic across isolates; a failed or crashed model turn still uses its slot.

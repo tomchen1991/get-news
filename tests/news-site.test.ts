@@ -164,6 +164,17 @@ describe('personal news schedule and D1 reservations', () => {
     expect(await reserve(store, 'jev', 'e', 'article', monday, '2026-11-09', '2026-11', 1, 2)).toBe(true);
   });
 
+  it('charges corrected credits to both caps even after failure; a new month starts fresh', async () => {
+    const { store } = await setup();
+    const book = (id: string, day: string) => reserve(store, 'search', id, 'q', monday, day, day.slice(0,7), 3, 4);
+    expect(await book('a', '2026-11-30')).toBe(true);
+    await store.run("UPDATE site_attempts SET units=3,status='failed' WHERE id='a'");
+    expect(await book('b', '2026-11-30')).toBe(false);
+    expect(await book('c', '2026-11-29')).toBe(true);
+    expect(await book('d', '2026-11-28')).toBe(false);
+    expect(await book('e', '2026-12-01')).toBe(true);
+  });
+
   it('admits dated results on the first search and uses overlapping windows thereafter', async () => {
     const { env, store } = await setup();
     let time = monday;
@@ -504,6 +515,20 @@ describe('public read-only news site', () => {
     expect(data.items).toHaveLength(1); expect(data.items[0].topicId).toBe('ai');
     expect(Object.keys(data.items[0]).sort()).toEqual(['id', 'url', 'title', 'summary', 'publishedAt', 'score', 'topicId', 'channel'].sort());
     expect(JSON.stringify(data)).not.toMatch(/private metrics|queries_json|guidance|Model 3|TAVILY/);
+  });
+  it('ranks only enabled topics and applies the limit after filtering recent public articles', async () => {
+    const { env, store } = await setup(); const now = Date.now();
+    await store.run("UPDATE site_topics SET enabled=0 WHERE id='agent'");
+    for (let i=0; i<102; i++) {
+      const id = String(i).padStart(3,'0'); await candidate(store, now, id);
+      await store.run("UPDATE site_candidates SET status='accepted',score=? WHERE article_id=?", i, id);
+      await store.run("INSERT INTO site_candidates(article_id,topic_id,status,created_at,score) VALUES(?,'agent','accepted',?,200)", id, now);
+    }
+    await store.run("UPDATE site_news SET published_at='2000-01-01T00:00:00Z' WHERE id='101'");
+    const res = await handleSiteRequest(new Request('https://news.example.com/api/news'), env);
+    const {items} = await res.json() as {items: {id:string;topicId:string}[]};
+    expect(items).toHaveLength(100); expect(items[0].id).toBe('100'); expect(items[99].id).toBe('001');
+    expect(items.every(x=>x.topicId==='ai')).toBe(true);
   });
   it('health does not pretend to validate D1 and database errors are sanitized', async () => {
     const env = { DB: { prepare: () => { throw new Error('private SQL'); } } } as unknown as SiteEnv;
