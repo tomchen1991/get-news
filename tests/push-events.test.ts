@@ -60,6 +60,15 @@ describe('transport-neutral high-interest push events', () => {
     await store.run("UPDATE site_candidates SET status='accepted'");
     expect(await capturePushEvents(env, now + 600000)).toBe(1);
   });
+  it('advances past nonqualifying judgments, drains the next page and leaves idle runs empty', async () => {
+    const { env, store, add } = await setup();
+    for (let i = 0; i < 100; i++) await add(`low${i}`, .7);
+    await add('next', .95);
+    expect(await capturePushEvents(env, now)).toBe(0);
+    expect(await store.first('SELECT seq FROM site_push_capture_cursor')).toMatchObject({ seq: 100 });
+    expect(await capturePushEvents(env, now)).toBe(1);
+    expect(await capturePushEvents(env, now)).toBe(0);
+  });
   it('requires opt-in and an explicit activation instant, without historical backfill', async () => {
     const { env, add } = await setup(); await add('old', .9);
     expect(await capturePushEvents({ ...env, PUSH_EVENTS_ENABLED: undefined }, now)).toBe(0);
