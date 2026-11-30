@@ -52,21 +52,24 @@ export async function capturePushEvents(env: PushEventEnv, now = Date.now()): Pr
   if (since > now) return 0;
   const threshold = pushThreshold(env);
   const store = new Store(env.DB);
+  const pending = await store.all<{ seq: number }>(`SELECT seq FROM site_push_judgments
+    WHERE seq>COALESCE((SELECT seq FROM site_push_capture_cursor WHERE activation=?),0) ORDER BY seq LIMIT 100`, since);
+  if (!pending.length) return 0;
+  let created = 0;
   const rows = await store.all<{
     id: string; title: string; url: string; published_at: string;
     attempt_id: string; evaluation_json: string;
   }>(`SELECT n.id,n.title,n.url,n.published_at,i.attempt_id,c.evaluation_json
-    FROM site_search_items i
-    JOIN site_attempts a ON a.id=i.attempt_id
-    JOIN site_candidates c ON c.article_id=i.article_id AND c.topic_id=i.topic_id
-    JOIN site_news n ON n.id=i.article_id
-    JOIN site_topics t ON t.id=i.topic_id
-    WHERE a.kind='search' AND a.id LIKE 'hourly:%' AND a.status='completed'
+    FROM site_push_judgments j
+    CROSS JOIN site_search_items i INDEXED BY site_search_item_candidate ON i.article_id=j.article_id AND i.topic_id=j.topic_id
+    CROSS JOIN site_attempts a ON a.id=i.attempt_id
+    CROSS JOIN site_candidates c ON c.article_id=i.article_id AND c.topic_id=i.topic_id
+    CROSS JOIN site_news n ON n.id=i.article_id
+    CROSS JOIN site_topics t ON t.id=i.topic_id
+    WHERE j.seq BETWEEN ? AND ? AND a.kind='search' AND a.id LIKE 'hourly:%' AND a.status='completed'
       AND a.started_at>=? AND a.started_at<=? AND c.status='accepted'
       AND c.score>? AND c.score<=100 AND t.enabled=1
-      AND NOT EXISTS (SELECT 1 FROM site_push_events e WHERE e.recipient_id='owner' AND e.article_id=n.id)
-    ORDER BY a.started_at,c.score DESC,n.id,i.topic_id LIMIT 100`, since, now, threshold * 100);
-  let created = 0;
+    ORDER BY a.started_at,c.score DESC,n.id,i.topic_id,a.id`, pending[0].seq, pending[pending.length - 1].seq, since, now, threshold * 100);
   for (const row of rows) {
     let judgment: { version?: unknown; worthReading?: unknown };
     try { judgment = JSON.parse(row.evaluation_json); } catch { continue; }
@@ -85,5 +88,9 @@ export async function capturePushEvents(env: PushEventEnv, now = Date.now()): Pr
     created += await store.run(`INSERT OR IGNORE INTO site_push_events(id,recipient_id,article_id,attempt_id,created_at,payload_json)
       VALUES(?,'owner',?,?,?,?)`, id, row.id, row.attempt_id, now, JSON.stringify(event));
   }
+  // Advance only after successful processing. Interrupted or concurrent batches
+  // are safe to replay via the existing event key; never move a cursor backwards.
+  await store.run(`INSERT INTO site_push_capture_cursor(activation,seq) VALUES(?,?)
+    ON CONFLICT(activation) DO UPDATE SET seq=max(seq,excluded.seq)`, since, pending[pending.length - 1].seq);
   return created;
 }
