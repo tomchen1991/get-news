@@ -14,6 +14,8 @@ import type { MessageCenterEnv } from './message-center';
 import type { NewsChatAuthEnv } from './news-chat-auth';
 
 export interface SiteEnv extends AccessEnv, PushEventEnv, WorkerPresenceEnv, MessageCenterEnv, NewsChatAuthEnv {
+  D1_PAUSED?: string;
+  PUBLIC_D1_PAUSED?: string;
   AI?: AiBinding;
   SEARCH_ENABLED?: string;
   JEV_ENABLED?: string;
@@ -114,7 +116,8 @@ export async function runNewsSite(env: SiteEnv, deps: { search?: SearchProvider;
   if (!lock) return { ...stats, busy: true };
   try {
     await store.run("UPDATE site_runs SET status='failed',finished_at=? WHERE status='running' AND started_at<?", start, start - 8 * 60000);
-    await store.run("UPDATE site_attempts SET status='failed',finished_at=?,error_code='interrupted' WHERE status='reserved' AND started_at<?", start, start - 8 * 60000);
+    // Recovery only needs live reservations, never the completed ledger.
+    await store.run("UPDATE site_attempts INDEXED BY site_attempts_reserved SET status='failed',finished_at=?,error_code='interrupted' WHERE status='reserved' AND started_at<?", start, start - 8 * 60000);
     await store.run("UPDATE site_candidates SET status='failed' WHERE status='evaluating' AND evaluated_at<?", start - 8 * 60000);
     await store.run("UPDATE site_candidates SET status='expired' WHERE status='pending' AND created_at<?", start - 2 * 86400000);
     await store.run("INSERT INTO site_runs(id,started_at,status) VALUES(?,?,'running')", runId, start);
@@ -127,9 +130,12 @@ export async function runNewsSite(env: SiteEnv, deps: { search?: SearchProvider;
       for (const topic of selected) {
         let queries = topicQueries(topic);
         if (hourly) {
-          const history = await store.all<{ ref: string; last_at: number }>("SELECT ref,MAX(started_at) AS last_at FROM site_attempts WHERE kind='search' GROUP BY ref");
-          const last = new Map(history.map(row => [row.ref, row.last_at]));
-          const ranked = await Promise.all(queries.map(async query => ({ query, last: last.get(await hash(`${topic.id}:${query}`)) ?? 0 })));
+          const ranked = await Promise.all(queries.map(async query => {
+            const ref = await hash(`${topic.id}:${query}`);
+            const last = await store.first<{ started_at: number }>(`SELECT started_at FROM site_attempts
+              WHERE kind='search' AND ref=? ORDER BY started_at DESC LIMIT 1`, ref);
+            return { query, last: last?.started_at ?? 0 };
+          }));
           // Rotate subqueries by last attempt (including failures), not just last success.
           queries = [ranked.sort((a, b) => a.last - b.last || a.query.localeCompare(b.query))[0].query];
         }
