@@ -7,8 +7,8 @@ import type { SiteEnv } from '../src/site/pipeline';
 const now = Date.parse('2026-11-17T04:00:00Z');
 const closes: (() => void)[] = [];
 afterEach(() => { closes.splice(0).forEach(close => close()); });
-async function setup() {
-  const { db, close } = createDatabase(); closes.push(close);
+async function setup(beforeMigration?: string) {
+  const { db, close, migrate } = createDatabase(beforeMigration); closes.push(close);
   const store = new Store(db);
   const env: SiteEnv = { DB: db, MESSAGE_CENTER_ENABLED: 'true', MESSAGE_CENTER_SINCE: '2026-11-17T00:00:00Z', MESSAGE_CENTER_PRODUCER_TOKEN: 'test-producer-token', NEWS_PUBLIC_URL: 'https://news.example.com' };
   async function article(id: string, score = .9, age = 0) {
@@ -21,7 +21,7 @@ async function setup() {
   async function digest(time = now) {
     await store.run("INSERT INTO site_digests(day,title,overview,stories_json,created_at,model,policy_version,profile_json,input_json,pending_count) VALUES('2026-11-17','日报','今日没有重要新闻','[]',?,'none',2,'PRIVATE','PRIVATE',0)", time);
   }
-  return { env, store, article, digest };
+  return { env, store, article, digest, migrate };
 }
 
 describe('message center delivery (all HTTP mocked)', () => {
@@ -66,6 +66,33 @@ describe('message center delivery (all HTTP mocked)', () => {
     ]);
     expect(await dispatchMessageCenter(env, { now, fetcher })).toBe(0);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it('backfills pending-only lookup without retrying historical or crash-left news reservations', async () => {
+    const { env, store, article, migrate } = await setup('0022_message_pending_index.sql');
+    const attempt = 'hourly:2026-11-17:12';
+    const eventId = (id: string) => `news-worth-reading:v1:owner:${id}`;
+    const push = (id: string) => store.run(`INSERT INTO site_push_events(id,recipient_id,article_id,attempt_id,created_at,payload_json)
+      VALUES(?,'owner',?,?,?,?)`, eventId(id), id, attempt, now, JSON.stringify({
+      id: eventId(id), type: 'news.worth-reading', recipientId: 'owner', judgment: { version: 2, worthReading: .9 },
+      article: { id, title: `News ${id}`, url: `https://example.com/${id}`, publishedAt: new Date(now).toISOString() },
+    }));
+    const reserve = (id: string, status: string) => store.run(`INSERT INTO site_message_deliveries(id,recipient_id,kind,local_day,status,payload_json,reserved_at)
+      VALUES(?,'owner','news','2026-11-17',?,'{}',?)`, eventId(id), status, now);
+    for (const status of ['reserved','accepted','rejected','unknown']) {
+      await article(status); await push(status); await reserve(status, status);
+    }
+    await article('pending'); await push('pending');
+    migrate();
+    await article('reserved-first'); await reserve('reserved-first', 'reserved'); await push('reserved-first');
+    expect(await store.all('SELECT article_id FROM site_push_events WHERE message_reserved=0')).toEqual([{ article_id: 'pending' }]);
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).externalId).toBe(eventId('pending'));
+      expect(await store.first('SELECT message_reserved FROM site_push_events WHERE id=?', eventId('pending'))).toEqual({ message_reserved: 1 });
+      return new Response(null, { status: 500 });
+    });
+    await dispatchMessageCenter(env, { now, fetcher });
+    await dispatchMessageCenter(env, { now, fetcher });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it('formats new titles as single-line plain text and removes a repeated digest heading', async () => {
     const { env, store, article, digest } = await setup();

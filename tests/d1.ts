@@ -2,10 +2,12 @@ import { URL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 /** Exercises production SQL against SQLite, no Cloudflare account needed. */
-export function createDatabase():{db:D1Database; close:()=>void} {
+export function createDatabase(beforeMigration?:string):{db:D1Database; close:()=>void; migrate:()=>void} {
  const sqlite=new DatabaseSync(':memory:');
  const directory=new URL('../migrations/',import.meta.url);
- for(const file of readdirSync(directory).filter(f=>f.endsWith('.sql')).sort()) sqlite.exec(readFileSync(new URL(file,directory),'utf8'));
+ const migrations=readdirSync(directory).filter(f=>f.endsWith('.sql')).sort();
+ const apply=(stop?:string)=>{while(migrations.length&&migrations[0]!==stop) sqlite.exec(readFileSync(new URL(migrations.shift()!,directory),'utf8'));};
+ apply(beforeMigration);
  class Statement {
   constructor(readonly sql:string,readonly params:unknown[]=[]){}
   bind(...params:unknown[]){return new Statement(this.sql,params);}
@@ -14,5 +16,5 @@ export function createDatabase():{db:D1Database; close:()=>void} {
   async run() {const r=sqlite.prepare(this.sql).run(...this.params as never[]);return {results:[],success:true,meta:{changes:Number(r.changes),last_row_id:Number(r.lastInsertRowid)}};}
  }
  const db={prepare:(sql:string)=>new Statement(sql),batch:async(stmts:Statement[])=>{sqlite.exec('BEGIN');try {const results=[];for(const s of stmts)results.push(await s.run());sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}},exec:async(sql:string)=>{sqlite.exec(sql);return {count:1,duration:0};}} as unknown as D1Database;
- return {db,close:()=>sqlite.close()};
+ return {db,close:()=>sqlite.close(),migrate:()=>apply()};
 }

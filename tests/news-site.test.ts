@@ -4,7 +4,7 @@ import { Store } from '../src/store';
 import { localClock, reserve, runNewsSite, topicQueries, type SiteEnv, type Topic } from '../src/site/pipeline';
 import { createJevEvaluator, parseEvaluation, selection, type Evaluation } from '../src/site/jev';
 import { createGatewayChat } from '../src/site/chat';
-import { handleSiteRequest } from '../src/site';
+import site, { handleSiteRequest } from '../src/site';
 import { rollingUpdates } from '../src/site/updates';
 import { generateDailyDigest } from '../src/site/digest';
 import { createTavilySearchProvider, SearchError, type SearchQuery } from '../src/search/providers';
@@ -162,6 +162,23 @@ describe('personal news schedule and D1 reservations', () => {
     expect(await reserve(store, 'search', 'c', 'query', monday, '2026-11-10', '2026-11', 1, 2)).toBe(true);
     expect(await reserve(store, 'search', 'd', 'query', monday, '2026-11-11', '2026-11', 1, 2)).toBe(false);
     expect(await reserve(store, 'jev', 'e', 'article', monday, '2026-11-09', '2026-11', 1, 2)).toBe(true);
+  });
+
+  it('checks both budget caps via daily rollups, not the historical attempts ledger', async () => {
+    const { store } = await setup();
+    await store.run(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n<2000)
+      INSERT INTO site_attempts(id,kind,day,month,ref,status,started_at)
+      SELECT 'old:'||n,'search',printf('2026-11-%02d', 1+n%30),'2026-11','q','completed',? FROM fixture`, monday);
+    const run = vi.spyOn(store, 'run');
+    const book = (id: string, monthly: number) => reserve(store, 'search', id, 'q', monday, '2026-11-09', '2026-11', 100, monthly);
+    expect(await book('capped', 2000)).toBe(false);
+    expect(await book('allowed', 2001)).toBe(true);
+    const [sql, ...bindings] = run.mock.calls[0];
+    const plan = (await store.all<{ detail: string }>('EXPLAIN QUERY PLAN ' + sql, ...bindings)).map(row => row.detail);
+    expect(plan.filter(detail => /SEARCH site_budget_days USING PRIMARY KEY/.test(detail))).toHaveLength(2);
+    expect(plan.filter(detail => /\b(?:SCAN|SEARCH) site_attempts\b/.test(detail))).toEqual([
+      expect.stringMatching(/SEARCH site_attempts USING .*\(id=\?\)/),
+    ]);
   });
 
   it('charges corrected credits to both caps even after failure; a new month starts fresh', async () => {
@@ -341,6 +358,23 @@ describe('personal news schedule and D1 reservations', () => {
     expect(await store.first("SELECT count(*) AS n FROM site_candidates WHERE status='expired'")).toEqual({ n: 2 });
   });
 
+  it('recovers only expired live reservations and keeps their charges', async () => {
+    const { env, store } = await setup();
+    const attempts = [['done', 'completed', -600000], ['stale', 'reserved', -600000], ['fresh', 'reserved', -60000]] as const;
+    for (const [id, status, offset] of attempts) {
+      await store.run(`INSERT INTO site_attempts(id,kind,day,month,ref,status,started_at)
+        VALUES(?,'jev','2026-11-09','2026-11',?,?,?)`, id, id, status, monday + offset);
+    }
+    const evaluator = { evaluate: vi.fn() };
+    await runNewsSite({ ...env, SEARCH_ENABLED: 'false', JEV_ENABLED: 'true' }, { evaluator, now: () => monday });
+    expect(await store.all('SELECT id,status,error_code FROM site_attempts ORDER BY id')).toEqual([
+      { id: 'done', status: 'completed', error_code: null },
+      { id: 'fresh', status: 'reserved', error_code: null },
+      { id: 'stale', status: 'failed', error_code: 'interrupted' },
+    ]);
+    expect(await store.first("SELECT units FROM site_budget_days WHERE kind='jev' AND day='2026-11-09'")).toEqual({ units: 3 });
+    expect(evaluator.evaluate).not.toHaveBeenCalled();
+  });
   it('marks interrupted evaluations failed instead of reissuing them', async () => {
     const { env, store } = await setup(); await candidate(store, monday);
     await store.run("UPDATE site_candidates SET status='evaluating',evaluated_at=?", monday - 600000);
@@ -529,6 +563,47 @@ describe('public read-only news site', () => {
     const {items} = await res.json() as {items: {id:string;topicId:string}[]};
     expect(items).toHaveLength(100); expect(items[0].id).toBe('100'); expect(items[99].id).toBe('001');
     expect(items.every(x=>x.topicId==='ai')).toBe(true);
+  });
+  it('can stop public D1 reads or pause the entire Worker D1 workload before scheduling any jobs', async () => {
+    const prepare = vi.fn(() => { throw new Error('unexpected D1 query'); });
+    const env = { DB: { prepare } as unknown as D1Database, PUBLIC_D1_PAUSED: 'true' };
+    const waitUntil = vi.fn();
+    const ctx = { waitUntil } as unknown as ExecutionContext;
+    for (const path of ['/api/news', '/api/updates', '/api/digests', '/api/digests/latest']) {
+      const res = await handleSiteRequest(new Request('https://news.example.com' + path), env, ctx);
+      expect(res.status).toBe(503); expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(await res.json()).toEqual({ error: 'd1_paused' });
+    }
+    const fullPause = { ...env, D1_PAUSED: 'true', MESSAGE_CENTER_ENABLED: 'true', SEARCH_ENABLED: 'true' };
+    for (const path of ['/ask', '/api/feedback', '/api/news-chat/login']) {
+      expect((await handleSiteRequest(new Request('https://news.example.com' + path), fullPause, ctx)).status).toBe(503);
+    }
+    expect((await handleSiteRequest(new Request('https://news.example.com/'), fullPause, ctx)).status).toBe(200);
+    await site.scheduled({ scheduledTime: Date.now() } as ScheduledController, fullPause, ctx);
+    expect(waitUntil).not.toHaveBeenCalled(); expect(prepare).not.toHaveBeenCalled();
+  });
+  it('serves repeated public feed requests from one canonical edge cache entry', async () => {
+    const { env } = await setup();
+    const prepare = vi.spyOn(env.DB, 'prepare');
+    const entries = new Map<string, Response>();
+    const put = vi.fn(async (key: Request, res: Response) => { entries.set(key.url, res); });
+    const match = vi.fn(async (key: Request) => entries.get(key.url)?.clone());
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
+    vi.stubGlobal('caches', { default: { match, put } });
+    try {
+      const first = await handleSiteRequest(new Request('https://news.example.com/api/updates'), env, ctx);
+      const calls = prepare.mock.calls.length;
+      expect(calls).toBeGreaterThan(0); expect(first.status).toBe(200);
+      await Promise.all(pending);
+      const second = await handleSiteRequest(new Request('https://news.example.com/api/updates?nonce=other'), env, ctx);
+      expect(await second.json()).toEqual(await first.json());
+      expect(prepare).toHaveBeenCalledTimes(calls); expect(put).toHaveBeenCalledTimes(1);
+      const paused = await handleSiteRequest(new Request('https://news.example.com/api/updates'), { ...env, PUBLIC_D1_PAUSED: 'true' }, ctx);
+      expect(paused.status).toBe(503); expect(match).toHaveBeenCalledTimes(2);
+      const failure = await handleSiteRequest(new Request('https://news.example.com/api/news'), { DB: { prepare: () => { throw new Error('offline'); } } as unknown as D1Database }, ctx);
+      expect(failure.status).toBe(503); expect(put).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
   });
   it('health does not pretend to validate D1 and database errors are sanitized', async () => {
     const env = { DB: { prepare: () => { throw new Error('private SQL'); } } } as unknown as SiteEnv;

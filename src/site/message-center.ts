@@ -81,8 +81,9 @@ export async function dispatchMessageCenter(env: SiteEnv, deps: { now?: number; 
   try {
     await capturePushEvents({ ...env, PUSH_EVENTS_ENABLED: 'true', PUSH_EVENTS_SINCE: new Date(since).toISOString() }, now);
   } catch { console.error('message_center_news_capture_failed'); }
-  const events = await store.all<{ payload_json: string }>(`SELECT payload_json FROM site_push_events e
-    WHERE created_at>=? AND created_at<=? AND NOT EXISTS(SELECT 1 FROM site_message_deliveries d WHERE d.id=e.id)
+  // Reserving a delivery also removes it from this partial index, before HTTP.
+  const events = await store.all<{ payload_json: string }>(`SELECT payload_json FROM site_push_events INDEXED BY site_push_message_pending
+    WHERE message_reserved=0 AND created_at>=? AND created_at<=?
     ORDER BY created_at,id LIMIT 100`, Math.max(since, now - 86400000), now);
   for (const row of events) {
     let event: PushEvent;

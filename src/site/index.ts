@@ -14,8 +14,10 @@ import { newsChatAsset } from './news-chat-page';
 import { authorizeNewsChat, clearNewsChatSession, handleNewsChatAuth, newsChatAuthConfigured, newsChatAuthError } from './news-chat-auth';
 export { NewsChatLoginLimiter } from './news-chat-login-limit';
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': status === 200 ? 'public, max-age=60' : 'no-store', 'X-Content-Type-Options': 'nosniff' } });
-export async function handleSiteRequest(request: Request, env: SiteEnv): Promise<Response> {
+const paused = () => json({ error: 'd1_paused' }, 503);
+export async function handleSiteRequest(request: Request, env: SiteEnv, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url), path = url.pathname;
+  if (env.D1_PAUSED === 'true' && (path.startsWith('/api/') || path === '/ask')) return paused();
   if (path.startsWith('/api/feedback')) return handleFeedbackRequest(request, env);
   if (path === '/api/news-chat') return handleNewsChat(request, env);
   const chatEnabled = newsChatEnabled(env);
@@ -32,6 +34,24 @@ export async function handleSiteRequest(request: Request, env: SiteEnv): Promise
   if (asset) return asset;
   if (path === '/health') return json({ service: 'get-news', mode: 'public-read-owner-feedback' });
   if (path !== '/api/updates' && path !== '/api/news' && path !== '/api/digests' && !/^\/api\/digests\/(latest|\d{4}-\d{2}-\d{2})$/.test(path)) return json({ error: 'not_found' }, 404);
+  if (env.PUBLIC_D1_PAUSED === 'true') return paused();
+  // Only fixed public representations go in cache. Never cache auth/feedback,
+  // and do not let arbitrary query strings turn the live feed into cache misses.
+  const cache = ctx && typeof caches !== 'undefined' &&
+    (path === '/api/updates' || path === '/api/news' || path === '/api/digests/latest' ||
+      (path === '/api/digests' && !url.searchParams.has('before'))) ? caches.default : undefined;
+  const key = new Request(new URL(`/_public-cache/v1${path}`, url.origin));
+  if (cache) {
+    const hit = await cache.match(key).catch(() => undefined);
+    if (hit) return hit;
+  }
+  const response = await readPublicData(url, env);
+  if (cache && ctx && response.ok) ctx.waitUntil(cache.put(key, response.clone()).catch(() => undefined));
+  return response;
+}
+
+async function readPublicData(url: URL, env: SiteEnv): Promise<Response> {
+  const path = url.pathname;
   try {
     const store = new Store(env.DB);
     if (path === '/api/updates') return json(await rollingUpdates(env.DB));
@@ -48,11 +68,12 @@ export async function handleSiteRequest(request: Request, env: SiteEnv): Promise
       const digest = await publicDigest(env.DB, day);
       return digest ? json(digest) : json({ error: 'digest_not_found' }, 404);
     }
-    // Explicit public projection. Never expose prompts, private profile, feedback or budgets.
+    // Explicit public projection. Use the winning candidate rowid directly so
+    // SQLite does not re-evaluate the correlated subquery to check the join key.
     const items = await store.all(`SELECT n.id,n.url,n.title,n.summary,n.published_at AS publishedAt,c.score,t.id AS topicId,t.name AS channel
       FROM site_news n INDEXED BY site_news_published
-      CROSS JOIN site_candidates c ON c.article_id=n.id AND c.topic_id=(
-        SELECT best.topic_id FROM site_candidates best INDEXED BY site_article_best_topic
+      CROSS JOIN site_candidates c ON c.rowid=(
+        SELECT best.rowid FROM site_candidates best INDEXED BY site_article_best_topic
         CROSS JOIN site_topics enabled ON enabled.id=best.topic_id
         WHERE best.article_id=n.id AND best.status='accepted' AND enabled.enabled=1
         ORDER BY best.score DESC,best.topic_id LIMIT 1)
@@ -67,6 +88,7 @@ export async function handleSiteRequest(request: Request, env: SiteEnv): Promise
 export default {
   fetch: handleSiteRequest,
   async scheduled(event: ScheduledController, env: SiteEnv, ctx: ExecutionContext) {
+    if (env.D1_PAUSED === 'true') return;
     ctx.waitUntil(announceRelease(env).catch(() => console.error('release_announcement_failed')));
     ctx.waitUntil(withWorkerPresence(env, async () => {
       try { if (await dispatchJevSmoke(env)) return; } catch (error) { console.error('jev_smoke_dispatch_failed', String(error)); return; }
