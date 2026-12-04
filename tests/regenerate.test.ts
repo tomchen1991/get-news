@@ -55,21 +55,21 @@ describe('explicit current-day Noul policy regeneration', () => {
     expect(await store.first('SELECT count(*) AS n FROM site_judgment_history')).toEqual({ n: 0 });
     expect(await store.first("SELECT count(*) AS n FROM site_attempts WHERE kind='search' OR id LIKE 'jev:v2:%'")).toEqual({ n: 0 });
   });
-  it('publishes a saved near-boundary draft with a provenance notice, without any provider call or extra model budget', async () => {
+  it('publishes a saved short draft unchanged without any provider call or extra model budget', async () => {
     const { env, store, chat, evaluator } = await setup(1);
     await store.run("UPDATE site_candidates SET status='accepted',score=78,evaluation_json=?", JSON.stringify({ version: 2, worthReading: 0.78 }));
-    const output = JSON.stringify({ title: '已保存的模型草稿', overview: '新'.repeat(195), stories: [{ title: '报道', articleIds: ['0'.repeat(64)] }] });
+    const overview = '新'.repeat(195);
+    const output = JSON.stringify({ title: '已保存的模型草稿', overview, stories: [{ title: '报道', articleIds: ['0'.repeat(64)] }] });
     await store.run("INSERT INTO site_digest_regenerations(day,authorization_id,month,status,started_at,model,diagnostic_json) VALUES(?,'saved','2026-11','failed',?,?,?)", day, now - 1000, env.DIGEST_MODEL, JSON.stringify({ error: { message: 'Invalid digest' }, output }));
     const configured = { ...env, DIGEST_MONTHLY_REQUESTS: '0', MANUAL_ISSUE_REUSE_JUDGMENTS: 'true', MANUAL_ISSUE_REPLAY_DRAFT_FROM: 'saved' };
     expect(await regenerateEmptyIssue(configured, day, 'saved-publish-01', { chat, evaluator, now: () => now })).toBe('published');
     expect(chat.complete).not.toHaveBeenCalled(); expect(evaluator.evaluate).not.toHaveBeenCalled();
     const issue = await publicDigest(env.DB, day);
-    expect(issue?.overview).toContain('以上仅据摘要整理，请核对原文。');
-    expect(issue!.overview.replace(/\s/gu, '').length).toBeGreaterThanOrEqual(200);
+    expect(issue?.overview).toBe(overview);
     expect(await store.first("SELECT model,status FROM site_digest_regenerations WHERE authorization_id='saved'")).toEqual({ model: env.DIGEST_MODEL, status: 'failed' });
     const replay = await store.first<any>("SELECT model,status,diagnostic_json FROM site_digest_regenerations WHERE authorization_id='saved-publish-01'");
     expect(replay).toMatchObject({ model: 'none', status: 'published' });
-    expect(JSON.parse(replay.diagnostic_json)).toMatchObject({ providerCall: false, editorialNoticeAdded: true, replayedFrom: 'saved' });
+    expect(JSON.parse(replay.diagnostic_json)).toMatchObject({ providerCall: false, bodyLength: 195, replayedFrom: 'saved' });
   });
   it('retains the existing issue when new model output is invalid and never retries its reservation', async () => {
     const { env, store, chat, evaluator } = await setup(1); const previous = await publicDigest(env.DB, day);

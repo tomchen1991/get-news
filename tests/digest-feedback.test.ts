@@ -158,17 +158,16 @@ describe('immutable daily digests and cited event grouping', () => {
     expect(digestLength((await publicDigest(env.DB, '2026-11-12'))!.overview)).toBe(240);
     expect(await store.first('SELECT policy_version FROM site_digests')).toEqual({ policy_version: 2 });
   });
-  it.each([189, 301])('fails closed on a nonempty %i-character digest without retrying', async length => {
+  it.each([30, 195, 322])('publishes a %i-character digest unchanged and only once', async length => {
     const { env, store } = await setup(); await article(store);
-    const model = { complete: vi.fn(async () => JSON.stringify({ title: '日报', overview: '新'.repeat(length), stories: [{ title: '发布', articleIds: [ids.a] }] })) };
-    expect(await generateDailyDigest(env, { chat: model, now: () => now })).toBe('failed');
-    expect(await publicDigest(env.DB, '2026-11-12')).toBeNull();
+    const overview = '新'.repeat(length) + '\n  ';
+    const model = { complete: vi.fn(async () => JSON.stringify({ title: '日报', overview, stories: [{ title: '发布', articleIds: [ids.a] }] })) };
+    expect(await generateDailyDigest(env, { chat: model, now: () => now })).toBe('published');
+    expect((await publicDigest(env.DB, '2026-11-12'))?.overview).toBe(overview);
     expect(await generateDailyDigest(env, { chat: model, now: () => now })).toBe('reserved_or_budget');
     expect(model.complete).toHaveBeenCalledTimes(1);
   });
-  it.each([200, 300])('accepts the %i-character boundary and excludes whitespace from the budget', length => {
-    const content = JSON.stringify({ title: '日报', overview: '新'.repeat(length) + '\n  ', stories: [{ title: '发布', articleIds: [ids.a] }] });
-    expect(digestLength(parseDigest(content, [{ id: ids.a } as DigestSource]).overview)).toBe(length);
+  it('counts Unicode code points excluding whitespace for diagnostics', () => {
     expect(digestLength('新 😀\n')).toBe(2);
   });
   it('provides bounded archive pagination and rejects invalid dates', async () => {
@@ -180,6 +179,8 @@ describe('immutable daily digests and cited event grouping', () => {
   });
   it.each([
     'not JSON', JSON.stringify({ title: '标题', overview: '概述', stories: [], extra: 'not allowed' }),
+    JSON.stringify({ title: '标题', overview: '  \n', stories: [] }),
+    JSON.stringify({ title: '标题', overview: '新'.repeat(1201), stories: [] }),
     JSON.stringify({ title: '标题', overview: 'https://invented.example.com', stories: [] }),
     JSON.stringify({ title: '标题', overview: body, stories: [{ title: '新闻', articleIds: [ids.b] }] }),
     JSON.stringify({ title: '标题', overview: body, stories: [{ title: '新闻', articleIds: [ids.a, ids.a] }] }),

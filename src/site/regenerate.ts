@@ -2,7 +2,7 @@ import { Store } from '../store';
 import { EDITORIAL_PROFILE } from '../llm/editorial-profile';
 import { createGatewayChat } from './chat';
 import { createJevEvaluator, type Evaluator } from './jev';
-import { DIGEST_SYSTEM, parseDigest, normalizeDigestOutput, digestLength, type Chat, type DigestSource } from './digest';
+import { DIGEST_SYSTEM, parseDigest, digestLength, type Chat, type DigestSource } from './digest';
 import { modelDiagnostic, redact } from './diagnostics';
 import { localClock, runNewsSite, type SiteEnv } from './pipeline';
 
@@ -86,8 +86,7 @@ export async function regenerateEmptyIssue(env: SiteEnv, day: string, authorizat
     const input = { date: day, cutoff: new Date(now()).toISOString(), recentStories: [], fixedEditorialProfile: EDITORIAL_PROFILE,
       articles: sources.map(s => ({ id: s.id, topicId: s.topicId, channel: s.channel, title: s.title.slice(0, 300), summary: s.summary.slice(0, 800), publishedAt: s.publishedAt, score: s.score })) };
     output = await chat.complete(DIGEST_SYSTEM, input);
-    const normalized = normalizeDigestOutput(output);
-    const draft = parseDigest(normalized.content, sources), used = new Set(draft.stories.flatMap(story => story.articleIds));
+    const draft = parseDigest(output, sources), used = new Set(draft.stories.flatMap(story => story.articleIds));
     const published = now();
     const pending = await store.first<{ n: number }>("SELECT count(*) AS n FROM site_candidates WHERE status IN ('pending','evaluating')");
     await env.DB.batch([
@@ -97,11 +96,11 @@ export async function regenerateEmptyIssue(env: SiteEnv, day: string, authorizat
         (SELECT ? FROM site_digests WHERE day=? AND model='none' AND stories_json='[]' AND created_at=?),?)`)
         .bind(day, authorization, JSON.stringify({ digest: previous, attempt: previousAttempt }), day, previous.created_at, published),
       env.DB.prepare(`UPDATE site_digests SET title=?,overview=?,stories_json=?,created_at=?,model=?,policy_version=2,profile_json=?,input_json=?,pending_count=? WHERE day=?`)
-        .bind(draft.title, draft.overview, JSON.stringify(draft.stories), published, model, JSON.stringify(EDITORIAL_PROFILE), JSON.stringify({ ...input, editorialNoticeAdded: normalized.noticeAdded, replayedFrom: replayFrom ?? null, rawModelOutput: output }), pending?.n ?? 0, day),
+        .bind(draft.title, draft.overview, JSON.stringify(draft.stories), published, model, JSON.stringify(EDITORIAL_PROFILE), JSON.stringify({ ...input, replayedFrom: replayFrom ?? null, rawModelOutput: output }), pending?.n ?? 0, day),
       ...sources.map(s => env.DB.prepare('INSERT INTO site_digest_inputs(day,article_id) VALUES(?,?)').bind(day, s.id)),
       ...sources.filter(s => used.has(s.id)).map(s => env.DB.prepare('INSERT INTO site_digest_sources(day,article_id,topic_id,snapshot_json) VALUES(?,?,?,?)').bind(day, s.id, s.topicId, JSON.stringify(s))),
       env.DB.prepare("UPDATE site_digest_regenerations SET status='published',finished_at=?,diagnostic_json=? WHERE day=? AND authorization_id=?")
-        .bind(published, JSON.stringify({ providerCall: !replayFrom, authoredByModel: model, replayedFrom: replayFrom ?? null, editorialNoticeAdded: normalized.noticeAdded, bodyLength: digestLength(draft.overview) }), day, authorization),
+        .bind(published, JSON.stringify({ providerCall: !replayFrom, authoredByModel: model, replayedFrom: replayFrom ?? null, bodyLength: digestLength(draft.overview) }), day, authorization),
     ]);
     return 'published';
   } catch (error) {
