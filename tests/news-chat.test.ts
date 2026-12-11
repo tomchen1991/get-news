@@ -310,6 +310,30 @@ describe('news chat', () => {
     } finally { clock.mockRestore(); vi.unstubAllGlobals(); f.close(); }
   });
 
+  it('lets only one overlapping chat request spend the last search credit', async () => {
+    const f = await fixture();
+    let releasePlans!: () => void;
+    const bothPlanning = new Promise<void>(resolve => { releasePlans = resolve; });
+    f.run.mockImplementation(async () => {
+      // Both requests must pass the initial budget read before either can reserve.
+      if (f.run.mock.calls.length === 2) releasePlans();
+      await bothPlanning;
+      return { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{"query":"TGA nominees","from":null,"to":null}' } }] };
+    });
+    try {
+      const env = { ...f.env, TAVILY_DAILY_CREDITS: '1', TAVILY_MONTHLY_CREDITS: '2' };
+      const responses = await Promise.all([handleNewsChat(f.request(), env, f.deps), handleNewsChat(f.request(), env, f.deps)]);
+      expect(f.run).toHaveBeenCalledTimes(2);
+      expect(responses.map(response => response.status).sort()).toEqual([200, 429]);
+      expect(await responses.find(response => response.status === 429)!.json()).toEqual({ error: 'budget_exhausted' });
+      expect(f.search).toHaveBeenCalledTimes(1);
+      expect((await env.DB.prepare('SELECT ref,status,units FROM site_attempts').all()).results).toEqual([
+        { ref: 'news-chat', status: 'completed', units: 1 },
+      ]);
+      expect(await env.DB.prepare("SELECT units FROM site_budget_days WHERE kind='search' AND day='2026-11-18'").first()).toEqual({ units: 1 });
+    } finally { f.close(); }
+  });
+
   it('does not search on an invalid plan, and caps concurrent failed turns', async () => {
     const f = await fixture();
     f.run.mockResolvedValue({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{"query":"TGA","from":"2026-02-31","to":"2026-11-17"}' } }] });

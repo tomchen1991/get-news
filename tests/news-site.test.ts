@@ -164,6 +164,22 @@ describe('personal news schedule and D1 reservations', () => {
     expect(await reserve(store, 'jev', 'e', 'article', monday, '2026-11-09', '2026-11', 1, 2)).toBe(true);
   });
 
+  it.each(['search', 'jev'] as const)('returns only one %s reservation for a duplicate ID with budget to spare', async kind => {
+    const { store } = await setup();
+    const refs = ['first', 'second'];
+    const booked = await Promise.all(refs.map(ref =>
+      reserve(store, kind, 'shared', ref, monday, '2026-11-09', '2026-11', 2, 2)));
+
+    expect(booked).toContain(true);
+    expect(booked).toContain(false);
+    expect(await store.all('SELECT id,kind,ref,status,units FROM site_attempts')).toEqual([
+      { id: 'shared', kind, ref: refs[booked.indexOf(true)], status: 'reserved', units: 1 },
+    ]);
+    expect(await store.all('SELECT kind,month,day,units FROM site_budget_days')).toEqual([
+      { kind, month: '2026-11', day: '2026-11-09', units: 1 },
+    ]);
+  });
+
   it('collects and judges after reservations update budget counters via triggers', async () => {
     const { env, store } = await setup();
     const search = { search: vi.fn(async () => ({ credits: 1, items: [item()] })) };
