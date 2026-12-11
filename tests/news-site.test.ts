@@ -164,16 +164,32 @@ describe('personal news schedule and D1 reservations', () => {
     expect(await reserve(store, 'jev', 'e', 'article', monday, '2026-11-09', '2026-11', 1, 2)).toBe(true);
   });
 
+  it('collects and judges after reservations update budget counters via triggers', async () => {
+    const { env, store } = await setup();
+    const search = { search: vi.fn(async () => ({ credits: 1, items: [item()] })) };
+    const evaluator = { evaluate: vi.fn(async () => good) };
+    const stats = await runNewsSite({ ...env, JEV_ENABLED: 'true' }, { search, evaluator, now: () => monday });
+    expect(stats).toMatchObject({ searches: 1, evaluations: 1, errors: 0 });
+    expect(search.search).toHaveBeenCalledTimes(1);
+    expect(evaluator.evaluate).toHaveBeenCalledTimes(1);
+    expect(await store.all('SELECT kind,status FROM site_attempts ORDER BY kind')).toEqual([
+      { kind: 'jev', status: 'completed' }, { kind: 'search', status: 'completed' },
+    ]);
+    expect(await store.all('SELECT kind,units FROM site_budget_days ORDER BY kind')).toEqual([
+      { kind: 'jev', units: 1 }, { kind: 'search', units: 1 },
+    ]);
+  });
+
   it('checks both budget caps via daily rollups, not the historical attempts ledger', async () => {
     const { store } = await setup();
     await store.run(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n<2000)
       INSERT INTO site_attempts(id,kind,day,month,ref,status,started_at)
       SELECT 'old:'||n,'search',printf('2026-11-%02d', 1+n%30),'2026-11','q','completed',? FROM fixture`, monday);
-    const run = vi.spyOn(store, 'run');
+    const first = vi.spyOn(store, 'first');
     const book = (id: string, monthly: number) => reserve(store, 'search', id, 'q', monday, '2026-11-09', '2026-11', 100, monthly);
     expect(await book('capped', 2000)).toBe(false);
     expect(await book('allowed', 2001)).toBe(true);
-    const [sql, ...bindings] = run.mock.calls[0];
+    const [sql, ...bindings] = first.mock.calls[0];
     const plan = (await store.all<{ detail: string }>('EXPLAIN QUERY PLAN ' + sql, ...bindings)).map(row => row.detail);
     expect(plan.filter(detail => /SEARCH site_budget_days USING PRIMARY KEY/.test(detail))).toHaveLength(2);
     expect(plan.filter(detail => /\b(?:SCAN|SEARCH) site_attempts\b/.test(detail))).toEqual([
