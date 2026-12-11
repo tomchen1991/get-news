@@ -164,16 +164,48 @@ describe('personal news schedule and D1 reservations', () => {
     expect(await reserve(store, 'jev', 'e', 'article', monday, '2026-11-09', '2026-11', 1, 2)).toBe(true);
   });
 
+  it.each(['search', 'jev'] as const)('returns only one %s reservation for a duplicate ID with budget to spare', async kind => {
+    const { store } = await setup();
+    const refs = ['first', 'second'];
+    const booked = await Promise.all(refs.map(ref =>
+      reserve(store, kind, 'shared', ref, monday, '2026-11-09', '2026-11', 2, 2)));
+
+    expect(booked).toContain(true);
+    expect(booked).toContain(false);
+    expect(await store.all('SELECT id,kind,ref,status,units FROM site_attempts')).toEqual([
+      { id: 'shared', kind, ref: refs[booked.indexOf(true)], status: 'reserved', units: 1 },
+    ]);
+    expect(await store.all('SELECT kind,month,day,units FROM site_budget_days')).toEqual([
+      { kind, month: '2026-11', day: '2026-11-09', units: 1 },
+    ]);
+  });
+
+  it('collects and judges after reservations update budget counters via triggers', async () => {
+    const { env, store } = await setup();
+    const search = { search: vi.fn(async () => ({ credits: 1, items: [item()] })) };
+    const evaluator = { evaluate: vi.fn(async () => good) };
+    const stats = await runNewsSite({ ...env, JEV_ENABLED: 'true' }, { search, evaluator, now: () => monday });
+    expect(stats).toMatchObject({ searches: 1, evaluations: 1, errors: 0 });
+    expect(search.search).toHaveBeenCalledTimes(1);
+    expect(evaluator.evaluate).toHaveBeenCalledTimes(1);
+    expect(await store.all('SELECT kind,status FROM site_attempts ORDER BY kind')).toEqual([
+      { kind: 'jev', status: 'completed' }, { kind: 'search', status: 'completed' },
+    ]);
+    expect(await store.all('SELECT kind,units FROM site_budget_days ORDER BY kind')).toEqual([
+      { kind: 'jev', units: 1 }, { kind: 'search', units: 1 },
+    ]);
+  });
+
   it('checks both budget caps via daily rollups, not the historical attempts ledger', async () => {
     const { store } = await setup();
     await store.run(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n<2000)
       INSERT INTO site_attempts(id,kind,day,month,ref,status,started_at)
       SELECT 'old:'||n,'search',printf('2026-11-%02d', 1+n%30),'2026-11','q','completed',? FROM fixture`, monday);
-    const run = vi.spyOn(store, 'run');
+    const first = vi.spyOn(store, 'first');
     const book = (id: string, monthly: number) => reserve(store, 'search', id, 'q', monday, '2026-11-09', '2026-11', 100, monthly);
     expect(await book('capped', 2000)).toBe(false);
     expect(await book('allowed', 2001)).toBe(true);
-    const [sql, ...bindings] = run.mock.calls[0];
+    const [sql, ...bindings] = first.mock.calls[0];
     const plan = (await store.all<{ detail: string }>('EXPLAIN QUERY PLAN ' + sql, ...bindings)).map(row => row.detail);
     expect(plan.filter(detail => /SEARCH site_budget_days USING PRIMARY KEY/.test(detail))).toHaveLength(2);
     expect(plan.filter(detail => /\b(?:SCAN|SEARCH) site_attempts\b/.test(detail))).toEqual([

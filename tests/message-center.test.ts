@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDatabase } from './d1';
 import { Store } from '../src/store';
 import { announceRelease, dispatchMessageCenter } from '../src/site/message-center';
+import { capturePushEvents } from '../src/site/push';
 import type { SiteEnv } from '../src/site/pipeline';
 
 const now = Date.parse('2026-11-17T04:00:00Z');
@@ -121,6 +122,27 @@ describe('message center delivery (all HTTP mocked)', () => {
     expect(await dispatchMessageCenter(configured, { now, fetcher })).toBe(0);
     expect(await store.first("SELECT count(*) AS n FROM site_message_deliveries WHERE kind='news'")).toEqual({ n: 9 });
   });
+  it('rechecks captured intents against the current 70-point threshold and publication age', async () => {
+    const { env, store, article } = await setup();
+    await article('below', .69);
+    await article('boundary', .7);
+    await article('eligible', .71);
+    await article('stale', .95, 86400001);
+    expect(await capturePushEvents({
+      ...env, PUSH_EVENTS_ENABLED: 'true', PUSH_EVENTS_SINCE: env.MESSAGE_CENTER_SINCE, PUSH_MIN_SCORE: '60',
+    }, now)).toBe(4);
+
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 201 }));
+    expect(await dispatchMessageCenter({ ...env, PUSH_MIN_SCORE: '70' }, { now, fetcher })).toBe(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toMatchObject({
+      type: 'news.worth-reading', metadata: { articleId: 'eligible', worthReading: .71 },
+    });
+    expect(await store.all('SELECT id,status FROM site_message_deliveries')).toEqual([
+      { id: 'news-worth-reading:v1:owner:eligible', status: 'accepted' },
+    ]);
+  });
+
   it.each(['timeout', '500', '409', '302'])('never automatically retries %s outcomes', async outcome => {
     const { env, store, digest } = await setup(); await digest();
     const fetcher = vi.fn(async () => { if (outcome === 'timeout') throw new Error('secret upstream body'); return new Response(null, { status: Number(outcome) }); });
